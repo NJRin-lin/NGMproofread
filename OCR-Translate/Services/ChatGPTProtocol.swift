@@ -120,17 +120,41 @@ enum ChatGPTProtocol {
         return (code, clientID)
     }
 
-    static func checkHTTP(_ response: URLResponse, data: Data = Data()) throws {
+    static func checkHTTP(_ response: URLResponse, data: Data = Data(), context: String = "ChatGPT 请求") throws {
         guard let http = response as? HTTPURLResponse else { throw ChatGPTError.message("ChatGPT 响应无效") }
         guard (200..<300).contains(http.statusCode) else {
-            // Never display raw auth responses, which can contain credentials.
+            // Only surface allow-listed diagnostic fields; never show raw response data,
+            // which could contain authorization codes or tokens.
+            let diagnostic = safeDiagnostic(from: data)
+            let requestID = http.value(forHTTPHeaderField: "x-request-id")
+            let suffix = [diagnostic, requestID.map { "request ID: \($0)" }]
+                .compactMap { $0 }.joined(separator: " · ")
+            let details = suffix.isEmpty ? "" : "\n\(suffix)"
             switch http.statusCode {
-            case 401: throw ChatGPTError.message("ChatGPT 登录已失效，请在设置中重新连接")
-            case 403: throw ChatGPTError.message("此账号尚未获准使用 ChatGPT 计划，请检查授权和账号资格")
-            case 429: throw ChatGPTError.message("ChatGPT 使用额度已达上限或请求过于频繁，请稍后重试")
-            default: throw ChatGPTError.message("ChatGPT 请求失败（HTTP \(http.statusCode)），请稍后重试")
+            case 400:
+                throw ChatGPTError.message("\(context)失败（HTTP 400）。这不是额度错误；可能是登录授权码失效、回调校验不一致或请求参数不匹配。请重新连接后重试。\(details)")
+            case 401: throw ChatGPTError.message("\(context)失败（HTTP 401）：登录凭据无效或已过期，请重新连接。\(details)")
+            case 403: throw ChatGPTError.message("\(context)失败（HTTP 403）：账号、计划授权或地区策略未允许此操作。\(details)")
+            case 429: throw ChatGPTError.message("\(context)失败（HTTP 429）：使用额度或请求频率达到限制。\(details)")
+            default: throw ChatGPTError.message("\(context)失败（HTTP \(http.statusCode)）。请稍后重试。\(details)")
             }
         }
+    }
+
+    private static func safeDiagnostic(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let nested = object["error"] as? [String: Any]
+        let code = (nested?["code"] as? String) ?? (object["error"] as? String)
+        let description = (nested?["message"] as? String)
+            ?? (nested?["error_description"] as? String)
+            ?? (object["error_description"] as? String)
+            ?? (object["detail"] as? String)
+        let safeCode = code.map { String($0.prefix(100)) }
+        // Error descriptions are provider diagnostics, not request/credential data.
+        // Bound their length and omit fields that may echo user-provided payloads.
+        let safeDescription = description.map { String($0.prefix(240)) }
+        let values = [safeCode, safeDescription].compactMap { $0 }.filter { !$0.isEmpty }
+        return values.isEmpty ? nil : values.joined(separator: ": ")
     }
 
     static func responseRequest(token: String, model: String, instructions: String, text: String) throws -> URLRequest {

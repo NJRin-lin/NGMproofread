@@ -168,7 +168,7 @@ final class ChatGPTClient: ObservableObject {
         let request = try ChatGPTProtocol.responseRequest(token: authorized.accessToken, model: model,
                                                           instructions: instructions, text: text)
         let (bytes, response) = try await session.bytes(for: request)
-        try ChatGPTProtocol.checkHTTP(response)
+        try ChatGPTProtocol.checkHTTP(response, context: "ChatGPT Responses 调用")
         var stream = ChatGPTStream()
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -231,7 +231,7 @@ final class ChatGPTClient: ObservableObject {
         request.httpBody = ChatGPTProtocol.form(fields)
         request.timeoutInterval = 30
         let (data, response) = try await session.data(for: request)
-        try ChatGPTProtocol.checkHTTP(response)
+        try ChatGPTProtocol.checkHTTP(response, data: data, context: "ChatGPT 登录凭据交换")
         let tokens = try JSONDecoder().decode(ChatGPTTokens.self, from: data)
         guard tokens.tokenType.lowercased() == "bearer", !tokens.accessToken.isEmpty, tokens.expiresIn > 0 else {
             throw ChatGPTError.message("ChatGPT 登录信息无效，请重新连接")

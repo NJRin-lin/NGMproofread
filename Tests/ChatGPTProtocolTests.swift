@@ -72,6 +72,22 @@ enum ChatGPTProtocolTests {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
             require(items.first(where: { $0.name == "prompt" })?.value == "consent")
         }
+        try check("OAuth HTTP 400 exposes safe error code and diagnostic without raw response") {
+            let payload = Data("{\"error\":\"invalid_grant\",\"error_description\":\"authorization code expired\",\"access_token\":\"DO_NOT_SHOW\"}".utf8)
+            let response = HTTPURLResponse(url: URL(string: "https://auth.openai.com/token")!, statusCode: 400,
+                                           httpVersion: nil, headerFields: ["x-request-id": "req_fixture"] )!
+            do {
+                try ChatGPTProtocol.checkHTTP(response, data: payload, context: "登录凭据交换")
+                preconditionFailure("Expected HTTP 400")
+            } catch let error as ChatGPTError {
+                let message = error.localizedDescription
+                require(message.contains("invalid_grant"))
+                require(message.contains("authorization code expired"))
+                require(message.contains("req_fixture"))
+                require(!message.contains("DO_NOT_SHOW"))
+                require(message.contains("不是额度错误"))
+            }
+        }
         try check("Subscription request uses Responses and supported fields only") {
             let request = try ChatGPTProtocol.responseRequest(token: "fixture-token", model: "account-model", instructions: "日文翻译", text: "こんにちは")
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
