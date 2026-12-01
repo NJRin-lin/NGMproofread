@@ -58,18 +58,41 @@ final class ChatGPTClient: ObservableObject {
             defer { isConnecting = false; loginTask = nil }
             do {
                 let redirect = try await login.start()
-                let state = try ChatGPTProtocol.random()
-                let nonce = try ChatGPTProtocol.random()
-                let verifier = try ChatGPTProtocol.random()
+                let pendingRegistration = previous == nil && !newAccount
+                    ? defaults.string(forKey: "chatgpt_pending_client_id") : nil
+                var state = try ChatGPTProtocol.random()
+                var nonce = try ChatGPTProtocol.random()
+                var verifier = try ChatGPTProtocol.random()
                 let url = ChatGPTProtocol.authorizeURL(hostID: hostID, redirect: redirect, state: state,
-                                                       nonce: nonce, verifier: verifier, account: previous)
-                let callback = try await login.authorize(at: url, state: state)
-                let authorization = try ChatGPTProtocol.callback(callback, state: state, account: previous)
-                let tokens = try await exchange([
-                    "grant_type": "authorization_code", "client_id": authorization.clientID,
-                    "code": authorization.code, "code_verifier": verifier,
-                    "redirect_uri": redirect, "resource": ChatGPTProtocol.resource
-                ])
+                    nonce: nonce, verifier: verifier, account: previous, registeredClientID: pendingRegistration)
+                var callback = try await login.authorize(at: url, state: state)
+                var authorization = try ChatGPTProtocol.callback(callback, state: state, account: previous,
+                    expectedClientID: pendingRegistration)
+                if previous == nil { defaults.set(authorization.clientID, forKey: "chatgpt_pending_client_id") }
+                let tokenFields = {
+                    ["grant_type": "authorization_code", "client_id": authorization.clientID,
+                     "code": authorization.code, "code_verifier": verifier,
+                     "redirect_uri": redirect, "resource": ChatGPTProtocol.resource]
+                }
+                let tokens: ChatGPTTokens
+                do {
+                    tokens = try await exchange(tokenFields())
+                } catch ChatGPTError.authorizationCodeRejected(_) {
+                    // Authorization codes are single-use. Per the SIWC recovery flow,
+                    // discard a rejected code and restart authorization using the
+                    // issued registration ID instead of dynamic_agent_client.
+                    status = "授权码未被接受，正在使用原注册重新登录…"
+                    state = try ChatGPTProtocol.random()
+                    nonce = try ChatGPTProtocol.random()
+                    verifier = try ChatGPTProtocol.random()
+                    let retryURL = ChatGPTProtocol.authorizeURL(hostID: hostID, redirect: redirect,
+                        state: state, nonce: nonce, verifier: verifier, account: previous,
+                        registeredClientID: authorization.clientID)
+                    callback = try await login.authorize(at: retryURL, state: state)
+                    authorization = try ChatGPTProtocol.callback(callback, state: state,
+                        account: previous, expectedClientID: authorization.clientID)
+                    tokens = try await exchange(tokenFields())
+                }
                 guard let idToken = tokens.idToken else { throw ChatGPTError.message("ChatGPT 未返回身份凭据，请重新登录") }
                 let discovery = try await ChatGPTDiscovery.load(session: session)
                 let (keyData, keyResponse) = try await session.data(from: discovery.jwksURI)
@@ -88,6 +111,9 @@ final class ChatGPTClient: ObservableObject {
                     idToken: idToken, expiresAt: Date().addingTimeInterval(tokens.expiresIn),
                     scopes: (tokens.scope ?? "").split(separator: " ").map(String.init), selectedModel: previous?.selectedModel)
                 try save(account)
+                if defaults.string(forKey: "chatgpt_pending_client_id") == authorization.clientID {
+                    defaults.removeObject(forKey: "chatgpt_pending_client_id")
+                }
                 generations[account.id] = UUID()
                 activeID = account.id
                 defaults.set(activeID, forKey: "chatgpt_active_account")

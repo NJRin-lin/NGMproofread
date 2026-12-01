@@ -4,9 +4,11 @@ import Security
 
 enum ChatGPTError: LocalizedError {
     case message(String)
+    case authorizationCodeRejected(String)
     var errorDescription: String? {
-        if case .message(let message) = self { return message }
-        return nil
+        switch self {
+        case .message(let message), .authorizationCodeRejected(let message): return message
+        }
     }
 }
 
@@ -80,8 +82,8 @@ enum ChatGPTProtocol {
     }
 
     static func authorizeURL(hostID: String, redirect: String, state: String, nonce: String,
-                             verifier: String, account: ChatGPTAccount?) -> URL {
-        var fields = ["client_id": account?.clientID ?? "dynamic_agent_client",
+                             verifier: String, account: ChatGPTAccount?, registeredClientID: String? = nil) -> URL {
+        var fields = ["client_id": registeredClientID ?? account?.clientID ?? "dynamic_agent_client",
                       "ext_agent_host_id": hostID, "redirect_uri": redirect,
                       "response_type": "code", "scope": scopes, "resource": resource,
                       "state": state, "nonce": nonce, "code_challenge_method": "S256",
@@ -90,7 +92,7 @@ enum ChatGPTProtocol {
             if let hint = account.idToken { fields["id_token_hint"] = hint }
             if !account.email.isEmpty { fields["login_hint"] = account.email }
             if !account.canUsePlan { fields["prompt"] = "consent" }
-        } else {
+        } else if registeredClientID == nil {
             fields["agent_name_hint"] = "NGM proofread"
         }
         var parts = URLComponents(string: issuer + "/api/accounts/authorize")!
@@ -98,7 +100,8 @@ enum ChatGPTProtocol {
         return parts.url!
     }
 
-    static func callback(_ url: URL, state: String, account: ChatGPTAccount?) throws -> (code: String, clientID: String) {
+    static func callback(_ url: URL, state: String, account: ChatGPTAccount?,
+                         expectedClientID: String? = nil) throws -> (code: String, clientID: String) {
         guard url.host == "127.0.0.1", url.path == "/auth/callback",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
             throw ChatGPTError.message("登录回调地址无效")
@@ -111,9 +114,10 @@ enum ChatGPTProtocol {
         }
         guard values["state"] == state else { throw ChatGPTError.message("登录验证不匹配，请重新连接") }
         if values["error"] != nil { throw ChatGPTError.message("登录或授权未完成，请重新连接 ChatGPT") }
-        let clientID = values["client_id"] ?? account?.clientID ?? ""
+        let clientID = values["client_id"] ?? expectedClientID ?? account?.clientID ?? ""
         guard !clientID.isEmpty, clientID != "dynamic_agent_client",
               account == nil || account?.clientID == clientID,
+              expectedClientID == nil || expectedClientID == clientID,
               let code = values["code"], !code.isEmpty else {
             throw ChatGPTError.message("ChatGPT 注册未完成或账号不匹配，请重新登录")
         }
@@ -126,12 +130,16 @@ enum ChatGPTProtocol {
             // Only surface allow-listed diagnostic fields; never show raw response data,
             // which could contain authorization codes or tokens.
             let diagnostic = safeDiagnostic(from: data)
+            let errorCode = safeErrorCode(from: data)
             let requestID = http.value(forHTTPHeaderField: "x-request-id")
             let suffix = [diagnostic, requestID.map { "request ID: \($0)" }]
                 .compactMap { $0 }.joined(separator: " · ")
             let details = suffix.isEmpty ? "" : "\n\(suffix)"
             switch http.statusCode {
             case 400:
+                if context == "ChatGPT 登录凭据交换", errorCode == "invalid_grant" {
+                    throw ChatGPTError.authorizationCodeRejected("ChatGPT 拒绝了这次一次性授权码（invalid_grant）。旧授权码已作废，需要用同一注册重新登录。\(details)")
+                }
                 throw ChatGPTError.message("\(context)失败（HTTP 400）。这不是额度错误；可能是登录授权码失效、回调校验不一致或请求参数不匹配。请重新连接后重试。\(details)")
             case 401: throw ChatGPTError.message("\(context)失败（HTTP 401）：登录凭据无效或已过期，请重新连接。\(details)")
             case 403: throw ChatGPTError.message("\(context)失败（HTTP 403）：账号、计划授权或地区策略未允许此操作。\(details)")
@@ -155,6 +163,12 @@ enum ChatGPTProtocol {
         let safeDescription = description.map { String($0.prefix(240)) }
         let values = [safeCode, safeDescription].compactMap { $0 }.filter { !$0.isEmpty }
         return values.isEmpty ? nil : values.joined(separator: ": ")
+    }
+
+    private static func safeErrorCode(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let nested = object["error"] as? [String: Any]
+        return (nested?["code"] as? String) ?? (object["error"] as? String)
     }
 
     static func responseRequest(token: String, model: String, instructions: String, text: String) throws -> URLRequest {
